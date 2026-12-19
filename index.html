@@ -4,232 +4,255 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#344b38">
-<meta name="apple-mobile-web-app-capable" content="yes">
 <title>Detektor-Fundkarte</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/full.umd.js"></script>
 <style>
 *{box-sizing:border-box}
-body{margin:0;font:16px system-ui;background:#f5f5ef;color:#243528;display:flex;flex-direction:column;height:100dvh}
-header{background:#344b38;color:white;padding:14px;font-weight:bold;font-size:20px}
-#map{flex:1;min-height:180px}
-footer{padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+body{margin:0;font:16px system-ui;color:#243528;background:#f5f5ef;display:flex;flex-direction:column;height:100dvh}
+header{background:#344b38;color:white;padding:13px;font-size:20px;font-weight:bold}
+#map{flex:1;min-height:180px;background:#d9dece}
+#gpsstatus,#status{padding:5px 12px;font-size:13px;overflow-wrap:anywhere}
+#gpsstatus{color:#245c9e;border-bottom:1px solid #ddd}
+footer{padding:9px;display:grid;grid-template-columns:1fr 1fr;gap:8px}
 button{border:0;border-radius:9px;background:#344b38;color:white;padding:13px;font:inherit;cursor:pointer}
 button:disabled{opacity:.5}
-#status{padding:8px 12px;font-size:13px;overflow-wrap:anywhere}
 .thumb{width:44px;height:44px;border:3px solid white;border-radius:8px;object-fit:cover;box-shadow:0 1px 5px #333}
 .leaflet-popup-content img{width:100%;max-height:300px;object-fit:contain}
 .leaflet-popup-content button{padding:8px;margin-top:8px}
-details{padding:0 12px 8px;font-size:12px}
+details{padding:0 12px 8px;font-size:12px;max-height:30vh;overflow:auto}
+details p{margin:5px 0}
 </style>
 </head>
 <body>
-<header>Detektor-Fundkarte 1.0</header>
+<header>Detektor-Fundkarte 1.1</header>
 <div id="map"></div>
+<div id="gpsstatus" role="status">GPS aus</div>
 <div id="status" role="status">Fundarchiv wird geladen …</div>
 <footer>
-<button id="import">Bilder importieren</button>
+<button id="import">Fundbild auswählen</button>
 <button id="gps">Mein Standort</button>
 </footer>
-<details>
-<summary>Hinweise</summary>
-Nur Fotos mit GPS-Daten werden importiert. Fotos werden verkleinert und lokal im Browser gespeichert. Browserdaten nicht löschen. Kartendienst erhält Kartenanfragen, aber keine Fundfotos. GPS benötigt HTTPS und Standortfreigabe. Für Google Fotos gegebenenfalls Originale zuerst herunterladen.
+<details><summary>Hinweise zum Import</summary>
+<p>Wähle die Originaldatei unter „Dateien“ (Filer / Mine filer), nicht die Foto-Vorschau. Aus Google Fotos gegebenenfalls zuerst das Original herunterladen.</p>
+<p>Fehlen GPS-Daten trotz Originaldatei, komprimiere das Foto in „Eigene Dateien“ zu einer ZIP-Datei und wähle diese hier aus. ZIP-Dateien mit ausgewählten Fotos werden ebenfalls gelesen.</p>
+<p>Nur gültige GPS-Koordinaten aus Fotodaten werden gespeichert, niemals dein aktueller Standort als Fundstelle. Kopien bleiben lokal im Browser. Browserdaten nicht löschen. Der Kartendienst erhält Kartenanfragen einschließlich der betrachteten Kartenbereiche.</p>
 </details>
-<input id="files" type="file" accept="image/*" multiple hidden>
+<input id="files" type="file" hidden>
 <script>
-const status=document.querySelector('#status'),
-say=s=>status.textContent=s;
-const map=L.map('map').setView([54.89,9.69],11);
-const sat=L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{
-maxZoom:19,attribution:'Tiles © Esri and contributors'
-}).addTo(map);
-const street=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{
-maxZoom:19,attribution:'© OpenStreetMap contributors'
-});
+const $=id=>document.getElementById(id);
+const say=s=>{$('status').textContent=s};
+const gpsSay=s=>{$('gpsstatus').textContent=s};
+const map=L.map('map',{maxZoom:22}).setView([54.89,9.69],11);
+const sat=L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxNativeZoom:19,maxZoom:22,attribution:'Tiles © Esri and contributors'}).addTo(map);
+const street=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxNativeZoom:19,maxZoom:22,attribution:'© OpenStreetMap contributors'});
 L.control.layers({'Satellit':sat,'Straßenkarte':street}).addTo(map);
+L.control.scale({imperial:false}).addTo(map);
 const finds=L.featureGroup().addTo(map);
-let db,count=0;
 const keys=new Set();
-
+let db,count=0;
 function req(r){
-return new Promise((ok,no)=>{
-r.onsuccess=()=>ok(r.result);
-r.onerror=()=>no(r.error)
-})
+ return new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
 }
-
-function write(mode,fn){
-return new Promise((ok,no)=>{
-const t=db.transaction('finds',mode);
-fn(t.objectStore('finds'));
-t.oncomplete=ok;
-t.onerror=()=>no(t.error);
-t.onabort=()=>no(t.error)
-})
+function write(fn){
+ return new Promise((ok,no)=>{
+  const t=db.transaction('finds','readwrite');
+  fn(t.objectStore('finds'));
+  t.oncomplete=ok;t.onerror=()=>no(t.error);t.onabort=()=>no(t.error);
+ });
 }
-
 function marker(f){
-keys.add(f.id);
-count++;
-const url=URL.createObjectURL(f.photo);
-const img=document.createElement('img');
-img.className='thumb';
-img.src=url;
-const m=L.marker([f.lat,f.lon],{
-icon:L.divIcon({
-html:img,className:'',
-iconSize:[44,44],iconAnchor:[22,22]
-})
-}).addTo(finds);
-const box=document.createElement('div'),
-pic=document.createElement('img'),
-label=document.createElement('div'),
-del=document.createElement('button');
-pic.src=url;
-label.textContent=f.name+' · '+f.lat.toFixed(6)+', '+f.lon.toFixed(6);
-del.textContent='Fund entfernen';
-del.onclick=async()=>{
-if(confirm('Fund aus der Karte entfernen?')){
-try{
-await write('readwrite',s=>s.delete(f.id));
-finds.removeLayer(m);
-URL.revokeObjectURL(url);
-keys.delete(f.id);
-count--;
-say(count+' Fundbilder gespeichert.')
-}catch(e){
-say('Löschen fehlgeschlagen: '+e.message)
+ keys.add(f.id);count++;
+ const url=URL.createObjectURL(f.photo);
+ const img=document.createElement('img');img.className='thumb';img.src=url;img.alt='Fundbild';
+ const m=L.marker([f.lat,f.lon],{icon:L.divIcon({html:img,className:'',iconSize:[44,44],iconAnchor:[22,22]})}).addTo(finds);
+ const box=document.createElement('div'),pic=document.createElement('img'),label=document.createElement('div'),del=document.createElement('button');
+ pic.src=url;pic.alt='Fund';label.textContent=f.name+' · '+f.lat.toFixed(6)+', '+f.lon.toFixed(6);
+ del.textContent='Fund entfernen';
+ del.onclick=async()=>{
+  if(!confirm('Fund aus der Karte entfernen?'))return;
+  try{await write(s=>s.delete(f.id));finds.removeLayer(m);URL.revokeObjectURL(url);keys.delete(f.id);count--;say(count+' Fundbilder gespeichert.')}
+  catch(e){say('Löschen fehlgeschlagen: '+e.message)}
+ };
+ box.append(pic,label,del);m.bindPopup(box,{maxWidth:300});
 }
-}
-};
-box.append(pic,label,del);
-m.bindPopup(box,{maxWidth:300})
-}
-
 async function init(){
-const r=indexedDB.open('detektor-fundkarte',1);
-r.onupgradeneeded=()=>r.result.createObjectStore('finds',{keyPath:'id'});
-db=await req(r);
-const all=await req(db.transaction('finds').objectStore('finds').getAll());
-all.forEach(marker);
-if(count)map.fitBounds(finds.getBounds(),{maxZoom:17,padding:[30,30]});
-say(count+' Fundbilder gespeichert.')
+ const r=indexedDB.open('detektor-fundkarte',1);
+ r.onupgradeneeded=()=>r.result.createObjectStore('finds',{keyPath:'id'});
+ db=await req(r);
+ const all=await req(db.transaction('finds').objectStore('finds').getAll());
+ all.forEach(marker);
+ if(count)map.fitBounds(finds.getBounds(),{maxZoom:17,padding:[30,30]});
+ say(count+' Fundbilder gespeichert.');
 }
-
-const ready=init().catch(e=>{
-say('Speicher nicht verfügbar: '+e.message);
-throw e
-});
-
+const ready=init().then(()=>true).catch(e=>{say('Speicher nicht verfügbar: '+e.message);return false});
+function validGPS(g){
+ return g && Number.isFinite(g.latitude) && Number.isFinite(g.longitude) &&
+ Math.abs(g.latitude)<=90 && Math.abs(g.longitude)<=180 && !(g.latitude===0&&g.longitude===0);
+}
+function jpegGPS(buffer){
+ const d=new DataView(buffer);
+ if(d.byteLength<4||d.getUint16(0)!==0xffd8)return null;
+ for(let p=2;p+4<=d.byteLength;){
+  if(d.getUint8(p++)!==255)break;
+  while(p<d.byteLength&&d.getUint8(p)===255)p++;
+  if(p>=d.byteLength)break;
+  const marker=d.getUint8(p++);
+  if(marker===0xda||marker===0xd9||p+2>d.byteLength)break;
+  const length=d.getUint16(p),start=p+2,end=p+length;
+  if(length<2||end>d.byteLength)break;
+  p=end;
+  if(marker!==0xe1||length<16||d.getUint32(start)!==0x45786966||d.getUint16(start+4)!==0)continue;
+  try{
+   const t=start+6,order=d.getUint16(t),little=order===0x4949;
+   if(!little&&order!==0x4d4d)continue;
+   const check=(o,n)=>{if(o<0||t+o+n>end)throw Error('EXIF bounds');return t+o};
+   const u16=o=>d.getUint16(check(o,2),little),u32=o=>d.getUint32(check(o,4),little);
+   if(u16(2)!==42)continue;
+   function entry(ifd,tag){
+    const n=u16(ifd);
+    for(let i=0;i<n;i++){const e=ifd+2+i*12;if(u16(e)===tag)return e;}
+    return null;
+   }
+   const gps=entry(u32(4),0x8825);
+   if(gps===null||u16(gps+2)!==4||u32(gps+4)!==1)continue;
+   const g=u32(gps+8);
+   function coordinate(refTag,valTag,positive,negative){
+    const r=entry(g,refTag),v=entry(g,valTag);
+    if(r===null||v===null||u16(r+2)!==2||u32(r+4)<1||u32(r+4)>4||u16(v+2)!==5||u32(v+4)!==3)return NaN;
+    const ref=String.fromCharCode(d.getUint8(check(r+8,1)));
+    if(ref!==positive&&ref!==negative)return NaN;
+    const at=u32(v+8),parts=[0,8,16].map(k=>u32(at+k)/u32(at+k+4));
+    if(parts.some(x=>!Number.isFinite(x)||x<0)||parts[1]>=60||parts[2]>=60)return NaN;
+    return (ref===negative?-1:1)*(parts[0]+parts[1]/60+parts[2]/3600);
+   }
+   const out={latitude:coordinate(1,2,'N','S'),longitude:coordinate(3,4,'E','W')};
+   if(validGPS(out))return out;
+  }catch(e){continue}
+ }
+ return null;
+}
+async function readGPS(file){
+ const raw=await file.arrayBuffer();
+ const g=jpegGPS(raw);
+ if(validGPS(g))return g;
+ if(window.exifr){
+  try{const x=await exifr.gps(file);if(validGPS(x))return x}
+  catch(e){if(!/\.jpe?g$/i.test(file.name))throw e}
+  return null;
+ }
+ if(/\.jpe?g$/i.test(file.name))return null;
+ throw Error('GPS-Bibliothek konnte nicht geladen werden. Internetverbindung prüfen.');
+}
 async function resize(f){
-const b=await createImageBitmap(f);
-try{
-const scale=Math.min(1,1000/Math.max(b.width,b.height));
-const c=document.createElement('canvas');
-c.width=Math.max(1,Math.round(b.width*scale));
-c.height=Math.max(1,Math.round(b.height*scale));
-c.getContext('2d').drawImage(b,0,0,c.width,c.height);
-return await new Promise((ok,no)=>c.toBlob(x=>x?ok(x):no(Error('Bildformat')),'image/jpeg',.82))
-}finally{b.close()}
+ const b=await createImageBitmap(f);
+ try{
+  const k=Math.min(1,1000/Math.max(b.width,b.height)),c=document.createElement('canvas');
+  c.width=Math.max(1,Math.round(b.width*k));c.height=Math.max(1,Math.round(b.height*k));
+  c.getContext('2d').drawImage(b,0,0,c.width,c.height);
+  return await new Promise((ok,no)=>c.toBlob(x=>x?ok(x):no(Error('Bildformat nicht unterstützt')),'image/jpeg',.82));
+ }finally{b.close()}
 }
-
-const input=document.querySelector('#files'),
-imp=document.querySelector('#import');
-imp.onclick=()=>input.click();
-
-input.onchange=async()=>{
-const files=Array.from(input.files);
-input.value='';
-imp.disabled=true;
-let added=0,missing=0,dup=0,errors=0;
-try{
-await ready;
-for(let i=0;i<files.length;i++){
-const f=files[i];
-say(`Import ${i+1}/${files.length} …`);
-try{
-const g=await exifr.gps(f);
-if(!g||!Number.isFinite(g.latitude)||!Number.isFinite(g.longitude)||Math.abs(g.latitude)>90||Math.abs(g.longitude)>180){
-missing++;
-continue
+const photoName=n=>/\.(jpe?g|png|heic|heif|webp|tiff?)$/i.test(n);
+async function getPhotos(f){
+ if(!/\.zip$/i.test(f.name)){
+  if(!photoName(f.name)&&!f.type.startsWith('image/'))throw Error('Bitte ein Fundfoto oder eine ZIP-Datei wählen.');
+  return [f];
+ }
+ if(f.size>150*1024*1024)throw Error('ZIP-Datei zu groß. Bitte weniger Bilder zusammenpacken.');
+ const raw=await f.arrayBuffer(),d=new DataView(raw),bytes=new Uint8Array(raw);
+ const u16=o=>d.getUint16(o,true),u32=o=>d.getUint32(o,true);
+ let end=d.byteLength-22;
+ while(end>=Math.max(0,d.byteLength-65557)&&u32(end)!==0x06054b50)end--;
+ if(end<Math.max(0,d.byteLength-65557))throw Error('ZIP-Datei unlesbar.');
+ if(u16(end+4)||u16(end+6))throw Error('Mehrteilige ZIP-Datei nicht unterstützt.');
+ const n=u16(end+10);let p=u32(end+16),total=0;
+ const photos=[];
+ for(let i=0;i<n;i++){
+  if(p+46>d.byteLength||u32(p)!==0x02014b50)throw Error('ZIP-Verzeichnis unlesbar.');
+  const flags=u16(p+8),method=u16(p+10),packed=u32(p+20),size=u32(p+24);
+  const nameLength=u16(p+28),offset=u32(p+42);
+  const name=new TextDecoder().decode(bytes.subarray(p+46,p+46+nameLength));
+  p+=46+nameLength+u16(p+30)+u16(p+32);
+  if(name.endsWith('/')||name.startsWith('__MACOSX/')||!photoName(name))continue;
+  total+=size;
+  if(size>50*1024*1024||total>150*1024*1024||photos.length>=50)throw Error('ZIP-Inhalt zu groß. Bitte weniger Bilder zusammenpacken.');
+  if(flags&1)throw Error('Passwortgeschützte ZIP-Datei nicht unterstützt.');
+  if(offset+30>d.byteLength||u32(offset)!==0x04034b50)throw Error('ZIP-Eintrag unlesbar.');
+  const at=offset+30+u16(offset+26)+u16(offset+28);
+  if(at+packed>d.byteLength)throw Error('ZIP-Eintrag beschädigt.');
+  let data=bytes.subarray(at,at+packed);
+  if(method===8){
+   if(!window.DecompressionStream)throw Error('Bitte Chrome aktualisieren, um ZIP-Dateien zu lesen.');
+   const stream=new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+   data=new Uint8Array(await new Response(stream).arrayBuffer());
+  }else if(method!==0)throw Error('ZIP-Kompressionsart nicht unterstützt.');
+  if(data.byteLength!==size)throw Error('ZIP-Eintrag beschädigt.');
+  photos.push(new File([data],name.split('/').pop()));
+ }
+ if(!photos.length)throw Error('Keine unterstützten Fotos in der ZIP-Datei.');
+ return photos;
 }
-const id=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await f.arrayBuffer())),x=>x.toString(16).padStart(2,'0')).join('');
-if(keys.has(id)){
-dup++;
-continue
-}
-const item={
-id,name:f.name,lat:g.latitude,lon:g.longitude,photo:await resize(f)
+$('import').onclick=()=>$('files').click();
+$('files').onchange=async()=>{
+ const selected=$('files').files[0];
+ $('files').value='';
+ if(!selected)return;
+ $('import').disabled=true;
+ let added=0,missing=0,dup=0,errors=0,lastError='',lastPosition=null;
+ try{
+  if(!await ready)throw Error('Lokaler Speicher nicht verfügbar.');
+  say('Lese Originaldatei …');
+  const files=await getPhotos(selected);
+  for(let i=0;i<files.length;i++){
+   const f=files[i];say('Lese GPS-Daten '+(i+1)+'/'+files.length+' …');
+   try{
+    const g=await readGPS(f);
+    if(!g){missing++;continue}
+    const id=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await f.arrayBuffer())),x=>x.toString(16).padStart(2,'0')).join('');
+    if(keys.has(id)){dup++;continue}
+    const item={id,name:f.name,lat:g.latitude,lon:g.longitude,photo:await resize(f)};
+    await write(s=>s.add(item));marker(item);added++;
+    lastPosition=[item.lat,item.lon];
+   }catch(e){errors++;lastError=e.message||String(e)}
+  }
+  if(added)follow=false;
+  if(added===1)map.setView(lastPosition,19);
+  else if(added>1)map.fitBounds(finds.getBounds(),{maxZoom:19,padding:[30,30]});
+  let result=count+' gespeichert · '+added+' neu · '+missing+' ohne GPS · '+dup+' doppelt · '+errors+' Fehler';
+  if(missing)result+=' — GPS fehlt oder wurde beim Auswählen entfernt. Originaldatei oder ZIP versuchen.';
+  if(errors)result+=' — '+lastError;
+  say(result);
+  if(added&&navigator.storage?.persist)navigator.storage.persist().catch(()=>{});
+ }catch(e){say('Import nicht möglich: '+e.message)}
+ finally{$('import').disabled=false}
 };
-await write('readwrite',s=>s.add(item));
-marker(item);
-added++
-}catch(e){
-errors++;
-console.error(e)
-}
-}
-if(added)map.fitBounds(finds.getBounds(),{maxZoom:17,padding:[30,30]});
-say(`${count} gespeichert · ${added} neu · ${missing} ohne GPS · ${dup} doppelt · ${errors} Fehler`);
-if(navigator.storage?.persist)navigator.storage.persist().catch(()=>{})
-}catch(e){
-say('Import fehlgeschlagen: '+e.message)
-}finally{
-imp.disabled=false
-}
-};
-
-let watch=null,dot,accuracy;
-const gps=document.querySelector('#gps');
-gps.onclick=()=>{
-if(watch!==null){
-navigator.geolocation.clearWatch(watch);
-watch=null;
-gps.textContent='Mein Standort';
-if(dot)map.removeLayer(dot);
-if(accuracy)map.removeLayer(accuracy);
-dot=accuracy=null;
-return
-}
-if(!navigator.geolocation||!isSecureContext){
-say('GPS benötigt eine sichere HTTPS-Adresse.');
-return
-}
-let first=true;
-gps.textContent='GPS beenden';
-watch=navigator.geolocation.watchPosition(p=>{
-const ll=[p.coords.latitude,p.coords.longitude];
-if(!dot){
-dot=L.circleMarker(ll,{
-radius:8,color:'white',weight:3,
-fillColor:'#248aff',fillOpacity:1
-}).addTo(map);
-accuracy=L.circle(ll,{
-radius:p.coords.accuracy,
-color:'#248aff',fillOpacity:.12
-}).addTo(map)
-}else{
-dot.setLatLng(ll);
-accuracy.setLatLng(ll).setRadius(p.coords.accuracy)
-}
-if(first){
-map.setView(ll,17);
-first=false
-}
-say(count+' Fundbilder · GPS-Genauigkeit ca. '+Math.round(p.coords.accuracy)+' m')
-},e=>{
-say('GPS: '+e.message);
-if(e.code===1){
-navigator.geolocation.clearWatch(watch);
-watch=null;
-gps.textContent='Mein Standort'
-}
-},{
-enableHighAccuracy:true,
-maximumAge:3000,
-timeout:20000
-})
+let watch=null,dot,accuracy,first=false,follow=false;
+map.on('dragstart',()=>{follow=false});
+$('gps').onclick=()=>{
+ if(watch!==null){
+  navigator.geolocation.clearWatch(watch);watch=null;
+  $('gps').textContent='Mein Standort';gpsSay('GPS aus');
+  if(dot)map.removeLayer(dot);
+  if(accuracy)map.removeLayer(accuracy);
+  dot=accuracy=null;return;
+ }
+ if(!navigator.geolocation||!isSecureContext){gpsSay('GPS benötigt HTTPS und Standortfreigabe.');return}
+ first=true;follow=true;$('gps').textContent='GPS beenden';gpsSay('Standort wird gesucht …');
+ watch=navigator.geolocation.watchPosition(p=>{
+  const ll=[p.coords.latitude,p.coords.longitude];
+  if(!dot){
+   accuracy=L.circle(ll,{radius:p.coords.accuracy,color:'#248aff',fillOpacity:.12,interactive:false}).addTo(map);
+   dot=L.circleMarker(ll,{radius:7,color:'white',weight:3,fillColor:'#248aff',fillOpacity:1,interactive:false}).addTo(map);
+  }else{dot.setLatLng(ll);accuracy.setLatLng(ll).setRadius(p.coords.accuracy)}
+  if(first){map.setView(ll,Math.max(map.getZoom(),18));first=false}
+  else if(follow&&!$('import').disabled)map.panTo(ll,{animate:false});
+  gpsSay('GPS-Genauigkeit ca. '+Math.round(p.coords.accuracy)+' m'+(follow?' · Standortverfolgung':''));
+ },e=>{
+  gpsSay('GPS: '+e.message);
+  if(e.code===1){navigator.geolocation.clearWatch(watch);watch=null;$('gps').textContent='Mein Standort'}
+ },{enableHighAccuracy:true,maximumAge:1000,timeout:20000});
 };
 </script>
 </body>
